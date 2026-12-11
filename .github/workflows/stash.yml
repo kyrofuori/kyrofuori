@@ -1,0 +1,59 @@
+name: restock the stash
+
+on:
+  schedule:               # nightly at 03:07 Kyiv time. Cron only speaks UTC, so both candidates are
+    - cron: "7 0 * * *"   # listed (00:07 UTC = 03:07 in Kyiv summer, 01:07 UTC = 03:07 in Kyiv winter)
+    - cron: "7 1 * * *"   # and the gate step below lets through only the one that matches today
+  workflow_dispatch:       # "Run workflow" button in the Actions tab
+  push:
+    branches: [main]
+    paths: [".github/stash/**", ".github/workflows/stash.yml"]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: stash
+  cancel-in-progress: true
+
+jobs:
+  restock:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Gate to 03:07 Kyiv time
+        id: gate
+        run: |
+          off=$(TZ=Europe/Kyiv date +%z)
+          [ "$off" = "+0200" ] || [ "$off" = "+0300" ] || off=$(TZ=Europe/Kiev date +%z)
+          cron="${{ github.event.schedule }}"
+          if [ "${{ github.event_name }}" != "schedule" ] \
+             || { [ "$off" != "+0200" ] && [ "$off" != "+0300" ] && [ "$cron" = "7 1 * * *" ]; } \
+             || { [ "$cron" = "7 0 * * *" ] && [ "$off" = "+0300" ]; } \
+             || { [ "$cron" = "7 1 * * *" ] && [ "$off" = "+0200" ]; }; then
+            echo "go=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "go=false" >> "$GITHUB_OUTPUT"; echo "Not 03:07 in Kyiv right now (UTC$off), skipping."
+          fi
+
+      - uses: actions/checkout@v4
+        if: steps.gate.outputs.go == 'true'
+
+      - uses: actions/setup-python@v5
+        if: steps.gate.outputs.go == 'true'
+        with:
+          python-version: "3.12"
+
+      - name: Rebuild stash feeds and specimen strip from public repos
+        if: steps.gate.outputs.go == 'true'
+        run: python .github/stash/stash.py
+        env:
+          STASH_USER: ${{ github.repository_owner }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Commit if anything changed
+        if: steps.gate.outputs.go == 'true'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add README.md assets
+          git diff --cached --quiet || { git commit -m "stash: restock"; git push; }
